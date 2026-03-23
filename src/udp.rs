@@ -18,7 +18,7 @@
 
 use core::convert::TryInto;
 
-use crate::{util, Error, Result};
+use crate::{util, EspPdu, Error, Result};
 
 /// Represents a UDP header and payload
 #[derive(Debug, Copy, Clone)]
@@ -26,9 +26,13 @@ pub struct UdpPdu<'a> {
     buffer: &'a [u8],
 }
 
+/// NAT-T (NAT Traversal) port used for ESP-over-UDP encapsulation
+pub const NAT_T_PORT: u16 = 4500;
+
 /// Contains the inner payload of a [`UdpPdu`]
 #[derive(Debug, Copy, Clone)]
 pub enum Udp<'a> {
+    Esp(EspPdu<'a>),
     Raw(&'a [u8]),
 }
 
@@ -69,8 +73,23 @@ impl<'a> UdpPdu<'a> {
     }
 
     /// Consumes this object and returns an object representing the inner payload of this PDU
+    ///
+    /// If the source or destination port is 4500 (NAT-T), this will attempt to parse
+    /// the payload as ESP. The first 4 bytes are checked for the non-ESP marker (all zeros
+    /// per RFC 3948 Section 2.2); if present, the payload is returned as raw data,
+    /// otherwise it's parsed as ESP.
     pub fn into_inner(self) -> Result<Udp<'a>> {
         let rest = &self.buffer[8..];
+        // Check for NAT-T encapsulated ESP (RFC 3948 Section 2.2)
+        // NAT-T uses port 4500, and the UDP payload starts with either:
+        // - Non-ESP marker: 4 zero bytes (for IKE keepalives), return as raw
+        // - ESP header: SPI (non-zero) followed by sequence number
+        if (self.source_port() == NAT_T_PORT || self.destination_port() == NAT_T_PORT)
+            && rest.len() >= 8
+            && rest[0..4] != [0, 0, 0, 0]
+        {
+            return Ok(Udp::Esp(EspPdu::new(rest)?));
+        }
         Ok(Udp::Raw(rest))
     }
 
@@ -119,5 +138,139 @@ impl<'a> UdpPdu<'a> {
 
     pub fn computed_data_offset(&'a self) -> usize {
         8
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_udp_esp_nat_t_dest_port() {
+        // UDP header with dest port 4500 (NAT-T), followed by ESP
+        // UDP: src=12345, dst=4500, len=24, checksum=0
+        // ESP: SPI=0x12345678, SeqNum=0x00000001
+        let buffer: [u8; 24] = [
+            0x30, 0x39, // Source port: 12345
+            0x11, 0x94, // Destination port: 4500
+            0x00, 0x18, // Length: 24
+            0x00, 0x00, // Checksum: 0
+            // ESP header
+            0x12, 0x34, 0x56, 0x78, // SPI
+            0x00, 0x00, 0x00, 0x01, // Sequence Number
+            // ESP payload
+            0xde, 0xad, 0xbe, 0xef,
+            0xca, 0xfe, 0xba, 0xbe,
+        ];
+
+        let udp = UdpPdu::new(&buffer).unwrap();
+        assert_eq!(udp.source_port(), 12345);
+        assert_eq!(udp.destination_port(), 4500);
+
+        match udp.into_inner().unwrap() {
+            Udp::Esp(esp) => {
+                assert_eq!(esp.spi(), 0x12345678);
+                assert_eq!(esp.sequence_number(), 1);
+            }
+            Udp::Raw(_) => panic!("Expected ESP, got Raw"),
+        }
+    }
+
+    #[test]
+    fn test_udp_esp_nat_t_src_port() {
+        // UDP header with src port 4500 (NAT-T), followed by ESP
+        let buffer: [u8; 24] = [
+            0x11, 0x94, // Source port: 4500
+            0x30, 0x39, // Destination port: 12345
+            0x00, 0x18, // Length: 24
+            0x00, 0x00, // Checksum: 0
+            // ESP header
+            0xaa, 0xbb, 0xcc, 0xdd, // SPI
+            0x00, 0x00, 0x00, 0x02, // Sequence Number
+            // ESP payload
+            0x11, 0x22, 0x33, 0x44,
+            0x55, 0x66, 0x77, 0x88,
+        ];
+
+        let udp = UdpPdu::new(&buffer).unwrap();
+        assert_eq!(udp.source_port(), 4500);
+
+        match udp.into_inner().unwrap() {
+            Udp::Esp(esp) => {
+                assert_eq!(esp.spi(), 0xaabbccdd);
+                assert_eq!(esp.sequence_number(), 2);
+            }
+            Udp::Raw(_) => panic!("Expected ESP, got Raw"),
+        }
+    }
+
+    #[test]
+    fn test_udp_non_esp_marker() {
+        // UDP on port 4500 with non-ESP marker (IKE keepalive)
+        // First 4 bytes of payload are zeros
+        let buffer: [u8; 16] = [
+            0x11, 0x94, // Source port: 4500
+            0x11, 0x94, // Destination port: 4500
+            0x00, 0x10, // Length: 16
+            0x00, 0x00, // Checksum: 0
+            // Non-ESP marker (4 zero bytes)
+            0x00, 0x00, 0x00, 0x00,
+            // IKE data
+            0x11, 0x22, 0x33, 0x44,
+        ];
+
+        let udp = UdpPdu::new(&buffer).unwrap();
+
+        match udp.into_inner().unwrap() {
+            Udp::Raw(data) => {
+                assert_eq!(data, &[0x00, 0x00, 0x00, 0x00, 0x11, 0x22, 0x33, 0x44]);
+            }
+            Udp::Esp(_) => panic!("Expected Raw (non-ESP marker), got ESP"),
+        }
+    }
+
+    #[test]
+    fn test_udp_regular_non_nat_t() {
+        // Regular UDP on non-NAT-T port
+        let buffer: [u8; 16] = [
+            0x00, 0x50, // Source port: 80
+            0x01, 0xbb, // Destination port: 443
+            0x00, 0x10, // Length: 16
+            0x00, 0x00, // Checksum: 0
+            // Payload (could look like ESP but shouldn't be parsed as such)
+            0x12, 0x34, 0x56, 0x78,
+            0x00, 0x00, 0x00, 0x01,
+        ];
+
+        let udp = UdpPdu::new(&buffer).unwrap();
+
+        match udp.into_inner().unwrap() {
+            Udp::Raw(data) => {
+                assert_eq!(data, &[0x12, 0x34, 0x56, 0x78, 0x00, 0x00, 0x00, 0x01]);
+            }
+            Udp::Esp(_) => panic!("Expected Raw, got ESP (shouldn't parse non-4500 as ESP)"),
+        }
+    }
+
+    #[test]
+    fn test_udp_nat_t_short_payload() {
+        // UDP on port 4500 but payload too short for ESP (< 8 bytes)
+        let buffer: [u8; 12] = [
+            0x11, 0x94, // Source port: 4500
+            0x30, 0x39, // Destination port: 12345
+            0x00, 0x0c, // Length: 12
+            0x00, 0x00, // Checksum: 0
+            // Short payload (only 4 bytes, not enough for ESP)
+            0x12, 0x34, 0x56, 0x78,
+        ];
+
+        let udp = UdpPdu::new(&buffer).unwrap();
+
+        match udp.into_inner().unwrap() {
+            Udp::Raw(data) => {
+                assert_eq!(data, &[0x12, 0x34, 0x56, 0x78]);
+            }
+            Udp::Esp(_) => panic!("Expected Raw (payload too short), got ESP"),
+        }
     }
 }

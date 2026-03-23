@@ -33,7 +33,7 @@ mod tcp;
 pub use tcp::{Tcp, TcpFlag, TcpOption, TcpPdu};
 
 mod udp;
-pub use udp::{Udp, UdpPdu};
+pub use udp::{Udp, UdpPdu, NAT_T_PORT};
 
 mod icmp;
 pub use icmp::{Icmp, IcmpPdu};

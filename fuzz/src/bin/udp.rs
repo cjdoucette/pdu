@@ -42,6 +42,15 @@ pub fn fuzz(data: &[u8]) {
                 .unwrap(),
             );
             udp_pdu.computed_checksum(&ip);
+            // Test inner parsing (includes ESP-over-UDP / NAT-T detection)
+            match udp_pdu.into_inner() {
+                Ok(Udp::Esp(esp_pdu)) => {
+                    esp_pdu.spi();
+                    esp_pdu.sequence_number();
+                }
+                Ok(Udp::Raw(_)) => {}
+                Err(_) => {}
+            }
         }
         Err(_) => {}
     }
